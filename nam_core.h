@@ -29,6 +29,7 @@
 #include "NAM/wavenet/model.h"
 #include "NAM/wavenet/slimmable.h"
 #include "NAM/wavenet/a2_fast.h"
+#include "NAM/wavenet/classic_fast.h"
 
 /**
  * nam_core

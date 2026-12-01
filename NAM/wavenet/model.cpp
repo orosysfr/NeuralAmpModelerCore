@@ -11,6 +11,7 @@
 #include "../registry.h"
 #include "slimmable.h"
 #include "model.h"
+#include "classic_fast.h"
 
 #if defined(NAM_ENABLE_A2_FAST)
   #include "a2_fast.h"
@@ -1232,6 +1233,12 @@ std::unique_ptr<nam::ModelConfig> nam::wavenet::create_config(const nlohmann::js
 #if defined(NAM_ENABLE_A2_FAST)
   if (int a2_channels = 0; nam::wavenet::a2_fast::is_a2_shape(config, &a2_channels))
     return nam::wavenet::a2_fast::create_a2_fast_config(config, sampleRate);
+#endif
+
+#if !defined(NAM_DISABLE_CLASSIC_FAST)
+  // Standard / lite / feather / nano shapes (all GENOME amp captures): fused fixed-shape implementation.
+  if (nam::wavenet::classic_fast::is_enabled() && nam::wavenet::classic_fast::is_classic_shape(config))
+    return nam::wavenet::classic_fast::create_classic_fast_config(config, sampleRate);
 #endif
 
   auto wc = std::make_unique<WaveNetConfig>();
