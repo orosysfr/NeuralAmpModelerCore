@@ -12,6 +12,7 @@
 #include "slimmable.h"
 #include "model.h"
 #include "classic_fast.h"
+#include "a2_fused.h"
 
 #if defined(NAM_ENABLE_A2_FAST)
   #include "a2_fast.h"
@@ -1229,6 +1230,12 @@ std::unique_ptr<nam::ModelConfig> nam::wavenet::create_config(const nlohmann::js
 {
   if (config_is_slimmable_wavenet(config))
     return nam::slimmable_wavenet::create_config(config, sampleRate);
+
+#if !defined(NAM_DISABLE_A2_FUSED)
+  // A2 standard / nano shapes (the submodels of NAM A2 SlimmableContainer files): fused fixed-shape implementation.
+  if (nam::wavenet::a2_fused::is_enabled() && nam::wavenet::a2_fused::is_a2_shape(config))
+    return nam::wavenet::a2_fused::create_a2_fused_config(config, sampleRate);
+#endif
 
 #if defined(NAM_ENABLE_A2_FAST)
   if (int a2_channels = 0; nam::wavenet::a2_fast::is_a2_shape(config, &a2_channels))

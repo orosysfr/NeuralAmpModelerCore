@@ -15,33 +15,7 @@
 #include "../activations.h"
 #include "../dsp.h"
 
-// -----------------------------------------------------------------------------------------------------------------
-// Instruction sets
-//   - Simd4: SSE on x86 (part of the x64 baseline), NEON on AArch64.
-//   - Avx2:  AVX2 + FMA, compiled where the compiler accepts AVX intrinsics without a global /arch flag (MSVC x64)
-//            and selected at runtime from CPUID, so the binary still runs on CPUs without AVX2.
-// -----------------------------------------------------------------------------------------------------------------
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
-  #define NAM_CF_X86 1
-  #include <immintrin.h>
-  #if defined(_MSC_VER)
-    #include <intrin.h>
-  #endif
-#elif defined(__aarch64__) || defined(_M_ARM64)
-  #define NAM_CF_NEON 1
-  #include <arm_neon.h>
-#endif
-
-#if defined(NAM_CF_X86) && defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
-  #define NAM_CF_AVX2 1
-#endif
-
-#if defined(_MSC_VER) && !defined(__clang__)
-  #define NAM_CF_INLINE __forceinline
-#else
-  #define NAM_CF_INLINE inline __attribute__((always_inline))
-#endif
-
+#include "fast_simd.h"
 
 namespace nam
 {
@@ -51,6 +25,8 @@ namespace classic_fast
 {
 namespace
 {
+
+using namespace fast_simd;
 
 std::atomic<bool> g_enabled{true};
 std::atomic<int> g_isa{static_cast<int>(Isa::Auto)};
@@ -62,106 +38,6 @@ constexpr int kChunk = 128;
 // Minimum ring length in frames. Rings shorter than this wrap almost every chunk, and each wrap costs a copy of the
 // chunk per channel row; 512 keeps that overhead small while a whole model stays around 300 KB.
 constexpr int kMinRing = 4 * kChunk;
-// Floats per row alignment unit (64 bytes).
-constexpr int kAlignFloats = 16;
-
-// -----------------------------------------------------------------------------------------------------------------
-// SIMD lanes. Each type exposes the same tiny interface so the layer kernel is written once.
-// W = lanes (consecutive frames processed together). bcast() reads a weight that was packed with R copies.
-// -----------------------------------------------------------------------------------------------------------------
-struct VScalar
-{
-  using T = float;
-  static constexpr int W = 1;
-  static NAM_CF_INLINE T loadu(const float* p) { return *p; }
-  static NAM_CF_INLINE void storeu(float* p, T v) { *p = v; }
-  static NAM_CF_INLINE T bcast(const float* p) { return *p; }
-  static NAM_CF_INLINE T set1(float v) { return v; }
-  static NAM_CF_INLINE T add(T a, T b) { return a + b; }
-  static NAM_CF_INLINE T mul(T a, T b) { return a * b; }
-  static NAM_CF_INLINE T fma(T a, T b, T c) { return a * b + c; }
-  static NAM_CF_INLINE T abs(T a) { return std::fabs(a); }
-  static NAM_CF_INLINE T div(T a, T b) { return a / b; }
-  static NAM_CF_INLINE void finish() {}
-};
-
-#if defined(NAM_CF_X86)
-// Weights are stored with 4 copies so a broadcast is one aligned load instead of load + shuffle.
-constexpr int kSimd4Rep = 4;
-struct VSimd4
-{
-  using T = __m128;
-  static constexpr int W = 4;
-  static NAM_CF_INLINE T loadu(const float* p) { return _mm_loadu_ps(p); }
-  static NAM_CF_INLINE void storeu(float* p, T v) { _mm_storeu_ps(p, v); }
-  static NAM_CF_INLINE T bcast(const float* p) { return _mm_load_ps(p); }
-  static NAM_CF_INLINE T set1(float v) { return _mm_set1_ps(v); }
-  static NAM_CF_INLINE T add(T a, T b) { return _mm_add_ps(a, b); }
-  static NAM_CF_INLINE T mul(T a, T b) { return _mm_mul_ps(a, b); }
-  static NAM_CF_INLINE T fma(T a, T b, T c) { return _mm_add_ps(_mm_mul_ps(a, b), c); }
-  static NAM_CF_INLINE T abs(T a) { return _mm_andnot_ps(_mm_set1_ps(-0.0f), a); }
-  static NAM_CF_INLINE T div(T a, T b) { return _mm_div_ps(a, b); }
-  static NAM_CF_INLINE void finish() {}
-};
-  #define NAM_CF_SIMD4 1
-#elif defined(NAM_CF_NEON)
-constexpr int kSimd4Rep = 1;
-struct VSimd4
-{
-  using T = float32x4_t;
-  static constexpr int W = 4;
-  static NAM_CF_INLINE T loadu(const float* p) { return vld1q_f32(p); }
-  static NAM_CF_INLINE void storeu(float* p, T v) { vst1q_f32(p, v); }
-  static NAM_CF_INLINE T bcast(const float* p) { return vld1q_dup_f32(p); }
-  static NAM_CF_INLINE T set1(float v) { return vdupq_n_f32(v); }
-  static NAM_CF_INLINE T add(T a, T b) { return vaddq_f32(a, b); }
-  static NAM_CF_INLINE T mul(T a, T b) { return vmulq_f32(a, b); }
-  static NAM_CF_INLINE T fma(T a, T b, T c) { return vfmaq_f32(c, a, b); }
-  static NAM_CF_INLINE T abs(T a) { return vabsq_f32(a); }
-  static NAM_CF_INLINE T div(T a, T b) { return vdivq_f32(a, b); }
-  static NAM_CF_INLINE void finish() {}
-};
-  #define NAM_CF_SIMD4 1
-#else
-constexpr int kSimd4Rep = 1;
-#endif
-
-#if defined(NAM_CF_AVX2)
-struct VAvx2
-{
-  using T = __m256;
-  static constexpr int W = 8;
-  static NAM_CF_INLINE T loadu(const float* p) { return _mm256_loadu_ps(p); }
-  static NAM_CF_INLINE void storeu(float* p, T v) { _mm256_storeu_ps(p, v); }
-  static NAM_CF_INLINE T bcast(const float* p) { return _mm256_broadcast_ss(p); }
-  static NAM_CF_INLINE T set1(float v) { return _mm256_set1_ps(v); }
-  static NAM_CF_INLINE T add(T a, T b) { return _mm256_add_ps(a, b); }
-  static NAM_CF_INLINE T mul(T a, T b) { return _mm256_mul_ps(a, b); }
-  static NAM_CF_INLINE T fma(T a, T b, T c) { return _mm256_fmadd_ps(a, b, c); }
-  static NAM_CF_INLINE T abs(T a) { return _mm256_andnot_ps(_mm256_set1_ps(-0.0f), a); }
-  static NAM_CF_INLINE T div(T a, T b) { return _mm256_div_ps(a, b); }
-  // Leave the upper YMM state clean before any non-VEX code runs (scalar tails, the rest of the host).
-  static NAM_CF_INLINE void finish() { _mm256_zeroupper(); }
-};
-
-bool cpu_has_avx2_fma()
-{
-  int r[4];
-  __cpuid(r, 0);
-  if (r[0] < 7)
-    return false;
-  __cpuid(r, 1);
-  const bool fma = (r[2] & (1 << 12)) != 0;
-  const bool osxsave = (r[2] & (1 << 27)) != 0;
-  const bool avx = (r[2] & (1 << 28)) != 0;
-  if (!(fma && osxsave && avx))
-    return false;
-  if ((_xgetbv(0) & 0x6) != 0x6) // OS saves XMM and YMM state
-    return false;
-  __cpuidex(r, 7, 0);
-  return (r[1] & (1 << 5)) != 0; // AVX2
-}
-#endif
 
 // Same rational approximation as nam::activations::fast_tanh, evaluated on a whole vector.
 template <class V>
@@ -205,62 +81,13 @@ struct Grouping
   static constexpr int NT = C <= 4 ? 2 : 1;
 };
 
-// Unrolled building blocks. Plain __forceinline functions over a fold expression, on purpose: MSVC fully unrolls
-// these and keeps the accumulators in registers, whereas loops get partially unrolled (accumulators bounce through
-// the stack) and nested generic lambdas stop being inlined under /GL + LTCG.
+// Unrolled building blocks (see fast_simd.h for why these are fold expressions rather than loops).
 // Arrays of NT * G vectors are indexed [t * G + o]: tile t (V::W frames each), output channel o of the group.
-template <int N>
-using Seq = std::make_integer_sequence<int, N>;
-
-// x[t] = src[t * W .. t * W + W)
-template <class V, int... I>
-NAM_CF_INLINE void k_load(typename V::T* x, const float* src, std::integer_sequence<int, I...>)
-{
-  ((x[I] = V::loadu(src + I * V::W)), ...);
-}
-// dst[t * W ..] = x[t]
-template <class V, int... I>
-NAM_CF_INLINE void k_store(float* dst, const typename V::T* x, std::integer_sequence<int, I...>)
-{
-  (V::storeu(dst + I * V::W, x[I]), ...);
-}
-// a[t, o] = mixin[o] * cond[t] + bias[o]
-template <class V, int R, int G, int... I>
-NAM_CF_INLINE void k_init(typename V::T* a, const float* mixin, const float* bias, const typename V::T* cn,
-                          std::integer_sequence<int, I...>)
-{
-  ((a[I] = V::fma(V::bcast(mixin + (I % G) * R), cn[I / G], V::bcast(bias + (I % G) * R))), ...);
-}
-// a[t, o] += w[o] * x[t]
-template <class V, int R, int G, int... I>
-NAM_CF_INLINE void k_fma(typename V::T* a, const float* w, const typename V::T* x, std::integer_sequence<int, I...>)
-{
-  ((a[I] = V::fma(V::bcast(w + (I % G) * R), x[I / G], a[I])), ...);
-}
 // z[t * C + o] = tanh(a[t, o])        (z already offset to the group's first channel)
 template <class V, int G, int C, int... I>
 NAM_CF_INLINE void k_tanh(typename V::T* z, const typename V::T* a, std::integer_sequence<int, I...>)
 {
   ((z[(I / G) * C + I % G] = tanh_fast<V>(a[I])), ...);
-}
-// r[t, o] = x0[o * hs + t * W ..] + bias[o]
-template <class V, int R, int G, int... I>
-NAM_CF_INLINE void k_resid(typename V::T* r, const float* x0, const int hs, const float* bias,
-                           std::integer_sequence<int, I...>)
-{
-  ((r[I] = V::add(V::loadu(x0 + (I % G) * hs + (I / G) * V::W), V::bcast(bias + (I % G) * R))), ...);
-}
-// r[t, o] += w[o] * z[t * C + j]
-template <class V, int R, int G, int C, int... I>
-NAM_CF_INLINE void k_fma_z(typename V::T* r, const float* w, const typename V::T* zj, std::integer_sequence<int, I...>)
-{
-  ((r[I] = V::fma(V::bcast(w + (I % G) * R), zj[(I / G) * C], r[I])), ...);
-}
-// out[o * os + t * W ..] = r[t, o]
-template <class V, int G, int... I>
-NAM_CF_INLINE void k_store_rows(float* out, const int os, const typename V::T* r, std::integer_sequence<int, I...>)
-{
-  (V::storeu(out + (I % G) * os + (I / G) * V::W, r[I]), ...);
 }
 // acc[t] += u * z[t * C + j]
 template <class V, int C, int... I>
@@ -449,33 +276,6 @@ RawArray read_array(WeightReader& r, const int in_size, const int channels, cons
       v = r.take();
   }
   return a;
-}
-
-// Float storage whose data() is 64-byte aligned.
-class AlignedFloats
-{
-public:
-  void assign(const size_t count)
-  {
-    _storage.assign(count + kAlignFloats, 0.0f);
-    const auto addr = reinterpret_cast<std::uintptr_t>(_storage.data());
-    const size_t misalign = (addr % (kAlignFloats * sizeof(float))) / sizeof(float);
-    _offset = misalign == 0 ? 0 : kAlignFloats - misalign;
-    _size = count;
-  }
-  float* data() { return _storage.data() + _offset; }
-  const float* data() const { return _storage.data() + _offset; }
-  size_t size() const { return _size; }
-
-private:
-  std::vector<float> _storage;
-  size_t _offset = 0;
-  size_t _size = 0;
-};
-
-constexpr int round_up(const int v, const int m)
-{
-  return (v + m - 1) / m * m;
 }
 
 // -----------------------------------------------------------------------------------------------------------------
@@ -680,7 +480,7 @@ private:
     const int f = layer_tiles<V, R, C, HasOut>(w, hist, taps, L.stride, _cond.data(), _y.data(), out, os, 0, n);
     V::finish();
     if (f < n)
-      layer_tiles<VScalar, R, C, HasOut>(w, hist, taps, L.stride, _cond.data(), _y.data(), out, os, f, n);
+      layer_tiles<typename Tail<V>::type, R, C, HasOut>(w, hist, taps, L.stride, _cond.data(), _y.data(), out, os, f, n);
   }
 
   template <class V, int R, int Cin, int Cout>
@@ -689,7 +489,7 @@ private:
     const int f = rechannel_tiles<V, R, Cin, Cout>(m, src, ss, dst, ds, 0, n);
     V::finish();
     if (f < n)
-      rechannel_tiles<VScalar, R, Cin, Cout>(m, src, ss, dst, ds, f, n);
+      rechannel_tiles<typename Tail<V>::type, R, Cin, Cout>(m, src, ss, dst, ds, f, n);
   }
 
   template <class V, int R>
@@ -899,29 +699,6 @@ bool tanh_is_fast_tanh()
 {
   return activations::Activation::get_activation(std::string("Tanh"))
          == activations::Activation::get_activation(std::string("Fasttanh"));
-}
-
-Isa resolve_isa(const Isa requested)
-{
-#if defined(NAM_CF_AVX2)
-  static const bool avx2 = cpu_has_avx2_fma();
-#else
-  const bool avx2 = false;
-#endif
-#if defined(NAM_CF_SIMD4)
-  const bool simd4 = true;
-#else
-  const bool simd4 = false;
-#endif
-  const Isa fallback = simd4 ? Isa::Simd4 : Isa::Scalar;
-  switch (requested)
-  {
-    case Isa::Scalar: return Isa::Scalar;
-    case Isa::Simd4: return fallback;
-    case Isa::Avx2:
-    case Isa::Auto:
-    default: return avx2 ? Isa::Avx2 : fallback;
-  }
 }
 
 struct ClassicFastConfig : public ModelConfig

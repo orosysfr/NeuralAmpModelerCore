@@ -30,6 +30,7 @@
 #include "NAM/wavenet/slimmable.h"
 #include "NAM/wavenet/a2_fast.h"
 #include "NAM/wavenet/classic_fast.h"
+#include "NAM/wavenet/a2_fused.h"
 
 /**
  * nam_core

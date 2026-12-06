@@ -23,6 +23,7 @@
 #include "NAM/wavenet/model.cpp"
 #include "NAM/wavenet/slimmable.cpp"
 #include "NAM/wavenet/classic_fast.cpp"
+#include "NAM/wavenet/a2_fused.cpp"
 #if defined(NAM_ENABLE_A2_FAST)
   #include "NAM/wavenet/a2_fast.cpp"
 #endif
