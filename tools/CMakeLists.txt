@@ -62,6 +62,16 @@ else()
 		"$<$<CONFIG:RELEASE>:-Ofast>"
 	)
 endif()
+# Fast paths (classic_fast / a2_fused) vs the generic WaveNet: accuracy, block-size independence, bit-exactness
+# against saved outputs, speed. Built from nam_core_aio.cpp, the same single translation unit GENOME compiles.
+add_executable(verify_fast_paths verify_fast_paths.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../nam_core_aio.cpp)
+target_compile_features(verify_fast_paths PUBLIC cxx_std_20)
+if (MSVC)
+	target_compile_options(verify_fast_paths PRIVATE "$<$<CONFIG:RELEASE>:/O2>")
+else()
+	target_compile_options(verify_fast_paths PRIVATE "$<$<CONFIG:RELEASE>:-O3>")
+endif()
+
 add_executable(run_tests run_tests.cpp test/allocation_tracking.cpp ${NAM_SOURCES})
 # Compile run_tests without optimizations to ensure allocation tracking works correctly
 # Also ensure assertions are enabled (NDEBUG is not defined) so tests actually run

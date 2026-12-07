@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,17 @@ struct Grouping
   static constexpr int G = C == 8 ? 4 : C;
   static constexpr int NT = C == 8 ? 2 : 3;
 };
+// NEON (32 vector registers, 4 FMA pipes of latency 4 on Apple M1) wants ~16 independent accumulators or more:
+//   - 8 channels: one pass of all 8 outputs over 2 tiles (16 chains; M1: 49x -> 74x real time at 128 frames).
+//   - 3 channels: one pass over 8 tiles (24 chains; M1: 336x -> 386x).
+template <int C>
+struct NeonGrouping
+{
+  static constexpr int G = C;
+  static constexpr int NT = C == 8 ? 2 : 8;
+};
+template <class V, int C>
+using GroupingFor = std::conditional_t<use_neon_lanes<V>, NeonGrouping<C>, Grouping<C>>;
 
 // z[t * C + o] = leaky(a[t, o]); the group's head rows (head + o * hs, at the tile's frames) get z (first layer) or
 // accumulate it (every other layer). z and head are already offset to the group's first channel.
@@ -97,7 +109,7 @@ NAM_CF_INLINE void layer_tile(const float* w, const int num_taps, const float* h
 {
   using T = typename V::T;
   using O = LayerOffsets<C>;
-  constexpr int G = Grouping<C>::G;
+  constexpr int G = GroupingFor<V, C>::G;
 
   T cn[NT];
   k_load<V>(cn, cond + f, Seq<NT>{});
@@ -456,7 +468,7 @@ private:
   template <class V, int R, bool First, bool HasOut>
   void run_layer(const Ring& L, float* out, const int os, const int n)
   {
-    constexpr int NT = Grouping<C>::NT;
+    constexpr int NT = GroupingFor<V, C>::NT;
     int taps[kMaxKernel * C];
     const int num_taps = tap_offsets(L, taps);
     const float* hist = rows(L);

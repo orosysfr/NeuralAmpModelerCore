@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -253,18 +254,73 @@ NAM_CF_INLINE void k_store(float* dst, const typename V::T* x, std::integer_sequ
   (V::storeu(dst + I * V::W, x[I]), ...);
 }
 
+#if defined(NAM_CF_NEON)
+// NEON lane forms. A group's G weights are contiguous (kSimd4Rep == 1), so one 128-bit load brings 4 of them and
+// vfmaq_laneq_f32 / vdupq_laneq_f32 pick each one from a register: a quarter of the loads of one ld1r per weight,
+// and the very same fused multiply-add, so the output is bit-identical to the broadcast form.
+// The last vector of a group whose size isn't a multiple of 4 reads up to 3 floats past it; AlignedFloats keeps
+// that much padding past the end of every buffer.
+template <class V>
+constexpr bool use_neon_lanes = std::is_same_v<V, VSimd4>;
+
+// clang's lane intrinsics (and vld1q_f32) are statement-expression macros, which a pack expansion can't contain:
+// these wrappers make them plain calls, with the lane as a template argument.
+NAM_CF_INLINE float32x4_t n_ld(const float* p)
+{
+  return vld1q_f32(p);
+}
+template <int L>
+NAM_CF_INLINE float32x4_t n_fma_lane(const float32x4_t acc, const float32x4_t x, const float32x4_t w)
+{
+  return vfmaq_laneq_f32(acc, x, w, L);
+}
+template <int L>
+NAM_CF_INLINE float32x4_t n_dup_lane(const float32x4_t w)
+{
+  return vdupq_laneq_f32(w, L);
+}
+template <int... Q>
+NAM_CF_INLINE void n_wload(float32x4_t* wv, const float* w, std::integer_sequence<int, Q...>)
+{
+  ((wv[Q] = n_ld(w + 4 * Q)), ...);
+}
+  #define NAM_CF_NEON_WLOAD(wv, w, G)                                                                                \
+    float32x4_t wv[((G) + 3) / 4];                                                                                     \
+    n_wload(wv, w, Seq<((G) + 3) / 4>{})
+#else
+template <class V>
+constexpr bool use_neon_lanes = false;
+#endif
+
 // Arrays of NT * G vectors below are indexed [t * G + o]: tile t (V::W frames each), output channel o of the group.
 // a[t, o] = mixin[o] * cond[t] + bias[o]
 template <class V, int R, int G, int... I>
 NAM_CF_INLINE void k_init(typename V::T* a, const float* mixin, const float* bias, const typename V::T* cn,
                           std::integer_sequence<int, I...>)
 {
+#if defined(NAM_CF_NEON)
+  if constexpr (use_neon_lanes<V>)
+  {
+    NAM_CF_NEON_WLOAD(mv, mixin, G);
+    NAM_CF_NEON_WLOAD(bv, bias, G);
+    ((a[I] = n_fma_lane<(I % G) % 4>(n_dup_lane<(I % G) % 4>(bv[(I % G) / 4]), cn[I / G], mv[(I % G) / 4])), ...);
+    return;
+  }
+#endif
   ((a[I] = V::fma(V::bcast(mixin + (I % G) * R), cn[I / G], V::bcast(bias + (I % G) * R))), ...);
 }
 // a[t, o] += w[o] * x[t]
 template <class V, int R, int G, int... I>
 NAM_CF_INLINE void k_fma(typename V::T* a, const float* w, const typename V::T* x, std::integer_sequence<int, I...>)
 {
+#if defined(NAM_CF_NEON)
+  if constexpr (use_neon_lanes<V>)
+  {
+    NAM_CF_NEON_WLOAD(wv, w, G);
+    ((a[I] = n_fma_lane<(I % G) % 4>(a[I], x[I / G], wv[(I % G) / 4])), ...);
+    return;
+  }
+#endif
   ((a[I] = V::fma(V::bcast(w + (I % G) * R), x[I / G], a[I])), ...);
 }
 // r[t, o] = x0[o * hs + t * W ..] + bias[o]
@@ -272,12 +328,28 @@ template <class V, int R, int G, int... I>
 NAM_CF_INLINE void k_resid(typename V::T* r, const float* x0, const int hs, const float* bias,
                            std::integer_sequence<int, I...>)
 {
+#if defined(NAM_CF_NEON)
+  if constexpr (use_neon_lanes<V>)
+  {
+    NAM_CF_NEON_WLOAD(bv, bias, G);
+    ((r[I] = vaddq_f32(n_ld(x0 + (I % G) * hs + (I / G) * V::W), n_dup_lane<(I % G) % 4>(bv[(I % G) / 4]))), ...);
+    return;
+  }
+#endif
   ((r[I] = V::add(V::loadu(x0 + (I % G) * hs + (I / G) * V::W), V::bcast(bias + (I % G) * R))), ...);
 }
 // r[t, o] += w[o] * z[t * C + j]
 template <class V, int R, int G, int C, int... I>
 NAM_CF_INLINE void k_fma_z(typename V::T* r, const float* w, const typename V::T* zj, std::integer_sequence<int, I...>)
 {
+#if defined(NAM_CF_NEON)
+  if constexpr (use_neon_lanes<V>)
+  {
+    NAM_CF_NEON_WLOAD(wv, w, G);
+    ((r[I] = n_fma_lane<(I % G) % 4>(r[I], zj[(I / G) * C], wv[(I % G) / 4])), ...);
+    return;
+  }
+#endif
   ((r[I] = V::fma(V::bcast(w + (I % G) * R), zj[(I / G) * C], r[I])), ...);
 }
 // out[o * os + t * W ..] = r[t, o]
@@ -287,13 +359,14 @@ NAM_CF_INLINE void k_store_rows(float* out, const int os, const typename V::T* r
   (V::storeu(out + (I % G) * os + (I / G) * V::W, r[I]), ...);
 }
 
-// Float storage whose data() is 64-byte aligned.
+// Float storage whose data() is 64-byte aligned, followed by at least kAlignFloats zeros of padding (the NEON lane
+// loads of a group's last weights may read a few floats past the end).
 class AlignedFloats
 {
 public:
   void assign(const size_t count)
   {
-    _storage.assign(count + kAlignFloats, 0.0f);
+    _storage.assign(count + 2 * kAlignFloats, 0.0f);
     const auto addr = reinterpret_cast<std::uintptr_t>(_storage.data());
     const size_t misalign = (addr % (kAlignFloats * sizeof(float))) / sizeof(float);
     _offset = misalign == 0 ? 0 : kAlignFloats - misalign;

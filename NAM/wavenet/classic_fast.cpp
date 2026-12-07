@@ -80,6 +80,17 @@ struct Grouping
   static constexpr int G = C <= 12 ? C : 8;
   static constexpr int NT = C <= 4 ? 2 : 1;
 };
+// NEON has 32 vector registers and 4 FMA pipes of latency 4 (Apple M1): it takes ~16 independent accumulators to keep
+// them busy, so passes are wider than the 16-register SSE / AVX shapes above. Measured on M1 at a 128-frame block:
+// standard 37x -> 56x real time, lite 41x -> 54x (96 kHz), feather 160x -> 209x, nano 500x -> 568x.
+template <int C>
+struct NeonGrouping
+{
+  static constexpr int G = C == 16 ? 8 : C; // C = 16: two passes of 8 outputs
+  static constexpr int NT = C >= 8 ? 2 : (C == 6 ? 3 : 4);
+};
+template <class V, int C>
+using GroupingFor = std::conditional_t<use_neon_lanes<V>, NeonGrouping<C>, Grouping<C>>;
 
 // Unrolled building blocks (see fast_simd.h for why these are fold expressions rather than loops).
 // Arrays of NT * G vectors are indexed [t * G + o]: tile t (V::W frames each), output channel o of the group.
@@ -113,7 +124,7 @@ NAM_CF_INLINE void layer_tile(const float* w, const float* hist, const int* taps
 {
   using T = typename V::T;
   using O = LayerOffsets<C>;
-  constexpr int G = Grouping<C>::G;
+  constexpr int G = GroupingFor<V, C>::G;
 
   T cn[NT];
   k_load<V>(cn, cond + f, Seq<NT>{});
@@ -164,7 +175,7 @@ template <class V, int R, int C, bool HasOut>
 int layer_tiles(const float* w, const float* hist, const int* taps, const int hs, const float* cond, float* y,
                 float* out, const int os, int f, const int n)
 {
-  constexpr int NT = Grouping<C>::NT;
+  constexpr int NT = GroupingFor<V, C>::NT;
   if constexpr (NT > 1)
   {
     for (; f + NT * V::W <= n; f += NT * V::W)
