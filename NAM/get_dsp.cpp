@@ -141,13 +141,14 @@ std::vector<float> GetWeights(nlohmann::json const& j)
 
 void populate_dsp_data(const nlohmann::json& config, dspData& returnedConfig)
 {
-  verify_config_version(config["version"].get<std::string>());
+  // at() throws on a missing key, where operator[] on a const json is undefined behaviour.
+  verify_config_version(config.at("version").get<std::string>());
 
-  nlohmann::json config_json = config["config"];
+  nlohmann::json config_json = config.at("config");
   std::vector<float> weights = GetWeights(config);
 
-  returnedConfig.version = config["version"].get<std::string>();
-  returnedConfig.architecture = config["architecture"].get<std::string>();
+  returnedConfig.version = config.at("version").get<std::string>();
+  returnedConfig.architecture = config.at("architecture").get<std::string>();
   returnedConfig.config = config_json;
   returnedConfig.metadata = config.value("metadata", nlohmann::json());
   returnedConfig.weights = weights;
